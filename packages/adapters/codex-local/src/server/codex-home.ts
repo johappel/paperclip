@@ -42,33 +42,64 @@ async function ensureParentDir(target: string): Promise<void> {
   await fs.mkdir(path.dirname(target), { recursive: true });
 }
 
-async function ensureSymlink(target: string, source: string): Promise<void> {
+function shouldCopyOnSymlinkFailure(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "EPERM" || code === "EACCES" || code === "ENOTSUP" || code === "UNKNOWN";
+}
+
+async function syncCopiedFile(target: string, source: string): Promise<void> {
+  await ensureParentDir(target);
+  await fs.copyFile(source, target);
+}
+
+async function ensureSymlinkOrCopiedFile(target: string, source: string): Promise<"symlink" | "copy"> {
   const existing = await fs.lstat(target).catch(() => null);
   if (!existing) {
     await ensureParentDir(target);
-    await fs.symlink(source, target);
-    return;
+    try {
+      await fs.symlink(source, target);
+      return "symlink";
+    } catch (error) {
+      if (!shouldCopyOnSymlinkFailure(error)) throw error;
+      await syncCopiedFile(target, source);
+      return "copy";
+    }
+  }
+
+  if (existing.isFile()) {
+    await syncCopiedFile(target, source);
+    return "copy";
   }
 
   if (!existing.isSymbolicLink()) {
-    return;
+    return "copy";
   }
 
   const linkedPath = await fs.readlink(target).catch(() => null);
-  if (!linkedPath) return;
+  if (!linkedPath) {
+    await fs.unlink(target).catch(() => {});
+    await syncCopiedFile(target, source);
+    return "copy";
+  }
 
   const resolvedLinkedPath = path.resolve(path.dirname(target), linkedPath);
-  if (resolvedLinkedPath === source) return;
+  if (resolvedLinkedPath === source) return "symlink";
 
   await fs.unlink(target);
-  await fs.symlink(source, target);
+  try {
+    await fs.symlink(source, target);
+    return "symlink";
+  } catch (error) {
+    if (!shouldCopyOnSymlinkFailure(error)) throw error;
+    await syncCopiedFile(target, source);
+    return "copy";
+  }
 }
 
 async function ensureCopiedFile(target: string, source: string): Promise<void> {
   const existing = await fs.lstat(target).catch(() => null);
   if (existing) return;
-  await ensureParentDir(target);
-  await fs.copyFile(source, target);
+  await syncCopiedFile(target, source);
 }
 
 export async function prepareManagedCodexHome(
@@ -86,7 +117,13 @@ export async function prepareManagedCodexHome(
   for (const name of SYMLINKED_SHARED_FILES) {
     const source = path.join(sourceHome, name);
     if (!(await pathExists(source))) continue;
-    await ensureSymlink(path.join(targetHome, name), source);
+    const mode = await ensureSymlinkOrCopiedFile(path.join(targetHome, name), source);
+    if (mode === "copy") {
+      await onLog(
+        "stdout",
+        `[paperclip] Mirrored Codex shared file "${name}" into "${targetHome}" because this host cannot create the required symlink.\n`,
+      );
+    }
   }
 
   for (const name of COPIED_SHARED_FILES) {
